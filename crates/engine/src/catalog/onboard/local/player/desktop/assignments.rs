@@ -91,10 +91,39 @@ pub struct OutputBank {
 fn can_output(stop: &AtomicBool, focused: impl FnOnce() -> bool) -> bool {
     !stop.load(Ordering::Acquire) && focused() && !stop.load(Ordering::Acquire)
 }
+fn desktop_active(target: Option<&foreground::Target>) -> bool {
+    match target {
+        Some(target) => target.focused(),
+        None => {
+            #[cfg(windows)]
+            {
+                foreground::interactive()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
+    }
+}
 impl OutputBank {
     pub fn start(
         table: Actions,
         target: foreground::Target,
+        muted: Vec<u8>,
+        layered: Vec<usize>,
+    ) -> Result<Self> {
+        Self::start_inner(table, Some(target), muted, layered)
+    }
+
+    #[cfg(windows)]
+    pub fn start_desktop(table: Actions, layered: Vec<usize>) -> Result<Self> {
+        Self::start_inner(table, None, Vec::new(), layered)
+    }
+
+    fn start_inner(
+        table: Actions,
+        target: Option<foreground::Target>,
         muted: Vec<u8>,
         layered: Vec<usize>,
     ) -> Result<Self> {
@@ -110,8 +139,12 @@ impl OutputBank {
                     desktop_output(table.0.first().context("Choose an assignment")?)?
                 };
                 #[cfg(target_os = "linux")]
-                let output = Mapped::game(target.window, &muted, &table.0)?;
-                let active = || can_output(&stop, || target.focused());
+                let output = Mapped::game(
+                    target.as_ref().context("Select the game window")?.window,
+                    &muted,
+                    &table.0,
+                )?;
+                let active = || can_output(&stop, || desktop_active(target.as_ref()));
                 Player::new(guard::output(output, active), table.0.len()).run_checked(|player| {
                     if ready.send(()).is_err() {
                         return Ok(());

@@ -49,6 +49,7 @@ struct Watch {
     check_at: Instant,
     checking: bool,
     due: bool,
+    local_switch: bool,
     device_due: bool,
     wake_color: bool,
     error: Option<String>,
@@ -63,6 +64,7 @@ impl Watch {
             owners: BTreeMap::new(),
             rate: Handover::Idle,
             due: true,
+            local_switch: false,
             device_due: Self::shared(unit.pid),
             wake_color: false,
             error: None,
@@ -90,6 +92,7 @@ impl Watch {
         self.wake_color = false;
         if !online {
             self.due = true;
+            self.local_switch = false;
             self.device_due = Self::shared(self.unit.pid);
             self.rate = Handover::Idle;
         }
@@ -328,6 +331,7 @@ impl State {
     pub fn cancel_replay(&mut self, endpoint: Unit) {
         if let Some(w) = self.get(endpoint) {
             w.due = false;
+            w.local_switch = false;
             w.device_due = false;
             w.rate = Handover::Idle;
         }
@@ -379,9 +383,15 @@ impl State {
     pub fn selected(&mut self, pid: u16) {
         if let Some(watch) = self.watches.get_mut(&pid) {
             watch.due = true;
+            watch.local_switch = false;
             watch.wake_color = false;
             watch.error = None;
             watch.rate = Handover::Idle;
+        }
+    }
+    pub fn selected_local(&mut self, pid: u16) {
+        if let Some(watch) = self.watches.get_mut(&pid) {
+            watch.local_switch = true;
         }
     }
     pub fn observe(&mut self, devices: &BTreeMap<u16, Unit>) {
@@ -904,6 +914,13 @@ impl App {
         }
     }
 
+    pub(super) fn local_mouse_profile_selected(&mut self, pid: u16) {
+        self.polling_profile_selected(pid);
+        if !restore::multi_slot(pid) && self.polling_selection_live(pid) {
+            self.reconnect.selected_local(pid);
+        }
+    }
+
     pub(super) fn poll_restores(&mut self, ctx: &Context) {
         if self.reconnect.watches.is_empty()
             || self.stopped
@@ -947,6 +964,7 @@ impl App {
             // Only the explicitly selected profile may take over a running
             // rule, and only once for this exact connection and slot.
             if let Handover::Selected(name, slot) = &w.rate {
+                let local_switch = w.local_switch;
                 let current = name == self.restore_profile_name(pid)
                     && self.polling_selection_live(pid)
                     && slot.as_ref().is_none_or(|key| {
@@ -955,12 +973,20 @@ impl App {
                     });
                 let request = current
                     .then(|| {
-                        Request::polling_activation(
-                            unit,
-                            slot.clone(),
-                            self.saved_settings(unit),
-                            self.library.products.get(&PRODUCTS[&pid].model),
-                        )
+                        if local_switch && slot.is_none() {
+                            Request::local_polling_activation(
+                                unit,
+                                self.saved_settings(unit),
+                                self.library.products.get(&PRODUCTS[&pid].model),
+                            )
+                        } else {
+                            Request::polling_activation(
+                                unit,
+                                slot.clone(),
+                                self.saved_settings(unit),
+                                self.library.products.get(&PRODUCTS[&pid].model),
+                            )
+                        }
                     })
                     .flatten();
                 let retry = Handover::Selected(name.clone(), slot.clone());
@@ -972,6 +998,7 @@ impl App {
                     // A superseded selection must not apply the replacement
                     // profile's other settings as a side effect either.
                     w.due = false;
+                    w.local_switch = false;
                 }
                 if let Some(request) = request {
                     w.rate = Handover::Applying;
@@ -996,20 +1023,32 @@ impl App {
                     return;
                 }
             }
-            let rate_done = self
+            let (rate_done, local_switch) = self
                 .reconnect
                 .watches
                 .get(&pid)
-                .is_some_and(|w| matches!(w.rate, Handover::Done));
-            let request = self.saved_settings(unit).and_then(|s| {
-                Request::from_profile(
+                .map_or((false, false), |w| {
+                    (matches!(w.rate, Handover::Done), w.local_switch)
+                });
+            let request = if local_switch {
+                Request::from_local_selection(
                     unit,
-                    s,
+                    self.saved_settings(unit),
                     self.library.products.get(&PRODUCTS[&pid].model),
                     &self.library.macros,
                     self.hardware.plates.get(&pid).copied(),
                 )
-            });
+            } else {
+                self.saved_settings(unit).and_then(|s| {
+                    Request::from_profile(
+                        unit,
+                        s,
+                        self.library.products.get(&PRODUCTS[&pid].model),
+                        &self.library.macros,
+                        self.hardware.plates.get(&pid).copied(),
+                    )
+                })
+            };
             let request = request
                 .map(|mut request| {
                     if rate_done {
@@ -1036,6 +1075,7 @@ impl App {
             };
             if request.is_none() && shared.is_none() {
                 w.due = false;
+                w.local_switch = false;
                 w.device_due = false;
                 w.check_at = now + Duration::from_secs(4);
                 continue;
@@ -1066,10 +1106,12 @@ impl App {
                         continue;
                     }
                     w.due = false;
+                    w.local_switch = false;
                     self.send(Job::RestoreSettings(Box::new(request)));
                     return;
                 }
                 w.due = false;
+                w.local_switch = false;
             }
         }
         if let Some((_, unit)) = color_check {

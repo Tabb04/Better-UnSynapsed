@@ -179,6 +179,31 @@ impl App {
                     arrival: Some(unit),
                 });
             }
+        } else if let Some(pid) = self.hardware.profile_connection(model)
+            && let Some(p) = PRODUCTS.get(&pid)
+            && self.local_controls(p)
+            && let Some(set) = self.library.products.get(&model)
+        {
+            let names: Vec<String> = set.entries.keys().cloned().collect();
+            if names.len() >= 2 {
+                let current = names
+                    .iter()
+                    .position(|n| n == &set.selected)
+                    .unwrap_or(0);
+                let next = if backward {
+                    if current == 0 {
+                        names.len() - 1
+                    } else {
+                        current - 1
+                    }
+                } else {
+                    (current + 1) % names.len()
+                };
+                let target = names[next].clone();
+                self.select_catalog_profile(p, &target);
+            } else {
+                self.info("Create at least two local profiles before cycling.");
+            }
         } else {
             self.info("Connect the device and store two profiles before cycling.");
         }
@@ -463,7 +488,7 @@ impl App {
         }
         Ok(plan)
     }
-    fn local_controls(&self, p: &Product) -> bool {
+    pub(super) fn local_controls(&self, p: &Product) -> bool {
         crate::catalog::buttons::live::Plan::available(p)
             || (!self.hardware.radios.contains_key(&p.pid)
                 && self
@@ -630,7 +655,12 @@ impl App {
             self.product.selected_catalog_profile();
         }
         if !edit_locally {
-            self.polling_profile_selected(p.pid);
+            if crate::game_keys::assignments::mouse(p) && self.catalog_selection(p, name).is_none()
+            {
+                self.local_mouse_profile_selected(p.pid);
+            } else {
+                self.polling_profile_selected(p.pid);
+            }
         }
         true
     }

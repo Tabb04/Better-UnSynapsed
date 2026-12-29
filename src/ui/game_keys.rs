@@ -133,6 +133,9 @@ pub(super) struct State {
     selected: Option<String>,
     armed: Option<Session>,
     linked: Vec<Session>,
+    desktop: std::collections::BTreeMap<u16, crate::game_input::DesktopSession>,
+    desktop_error: std::collections::BTreeMap<u16, String>,
+    desktop_check: Option<Instant>,
     session_only: bool,
     retry_link: Option<(String, Instant)>,
     last_mouse_open: Option<(u16, Instant)>,
@@ -185,6 +188,183 @@ impl App {
             && let Err(e) = s.stop()
         {
             self.key_release_failed(format!("Keyboard session ended. {e:#}"));
+        }
+    }
+    pub(in crate::ui) fn desktop_buttons_running(&self, pid: u16) -> bool {
+        self.game_keys
+            .desktop
+            .get(&pid)
+            .is_some_and(crate::game_input::DesktopSession::active)
+    }
+    pub(super) fn stop_desktop_mouse_buttons(&mut self, pid: u16) {
+        if let Some(mut session) = self.game_keys.desktop.remove(&pid)
+            && let Err(e) = session.stop()
+        {
+            self.key_release_failed(format!("Desktop button playback stopped. {e:#}"));
+        }
+    }
+    pub(super) fn stop_all_desktop_mouse_buttons(&mut self) {
+        let pids: Vec<u16> = self.game_keys.desktop.keys().copied().collect();
+        for pid in pids {
+            self.stop_desktop_mouse_buttons(pid);
+        }
+    }
+    pub(in crate::ui) fn toggle_desktop_mouse_buttons(&mut self, pid: u16) {
+        if !crate::game_input::DesktopSession::supported() {
+            return;
+        }
+        self.game_keys.desktop_error.remove(&pid);
+        self.game_keys.release_error = None;
+        if !self.desktop_mouse_buttons_enabled(pid) {
+            if self.set_desktop_mouse_buttons_enabled(pid, true)
+                && self.desktop_mouse_buttons_paused()
+            {
+                self.set_desktop_mouse_buttons_paused(false);
+            }
+        } else if self.desktop_mouse_buttons_paused() {
+            self.set_desktop_mouse_buttons_paused(false);
+        } else if self.set_desktop_mouse_buttons_paused(true) {
+            self.stop_all_desktop_mouse_buttons();
+        }
+    }
+    fn poll_desktop_mouse_buttons(&mut self, ctx: &Context) {
+        if !crate::game_input::DesktopSession::supported() {
+            return;
+        }
+        let blocked = self.closing
+            || self.stopped
+            || self.exit_after_io
+            || self.load_error.is_some()
+            || self.hardware.inventory_failed()
+            || self.game_keys.release_error.is_some()
+            || self.desktop_mouse_buttons_paused()
+            || self.recorder.is_some()
+            || self.editor.game_take.is_some()
+            || self.game_keys.armed.is_some()
+            || self.game_keys.access != DesktopAccess::Selected;
+        if blocked {
+            self.stop_all_desktop_mouse_buttons();
+            return;
+        }
+        let enabled: Vec<u16> = self.desktop_mouse_buttons_pids().iter().copied().collect();
+        let stale: Vec<u16> = self
+            .game_keys
+            .desktop
+            .keys()
+            .copied()
+            .filter(|pid| {
+                !enabled.contains(pid)
+                    || !self.hardware.connected.contains(pid)
+                    || self.catalog_preview(*pid)
+                    || self.playback.contains_key(pid)
+                    || self.foreground_inputs(*pid)
+            })
+            .collect();
+        for pid in stale {
+            self.stop_desktop_mouse_buttons(pid);
+        }
+        let delay = Duration::from_millis(120);
+        let due = self
+            .game_keys
+            .desktop_check
+            .is_none_or(|at| at.elapsed() >= delay);
+        let mut needs_poll = false;
+        for pid in enabled {
+            if self.game_keys.release_error.is_some() {
+                break;
+            }
+            if !self.hardware.connected.contains(&pid)
+                || self.catalog_preview(pid)
+                || self.playback.contains_key(&pid)
+                || self.foreground_inputs(pid)
+            {
+                continue;
+            }
+            let Some(p) = PRODUCTS
+                .get(&pid)
+                .filter(|p| crate::game_keys::assignments::mouse(p))
+            else {
+                continue;
+            };
+            let set = self.library.products.get(&p.model);
+            let profile = set.map_or_else(|| "Default".to_owned(), |s| s.selected.clone());
+            let config = match Config::reviewed(p, set, &self.library.macros) {
+                Ok(config) => config,
+                Err(e) => {
+                    self.stop_desktop_mouse_buttons(pid);
+                    self.game_keys.desktop_error.insert(pid, e.to_string());
+                    continue;
+                }
+            };
+            if !config.needs_filter() {
+                self.stop_desktop_mouse_buttons(pid);
+                self.game_keys.desktop_error.remove(&pid);
+                continue;
+            }
+            if let Some(label) = self.conflicting_shortcut(&config) {
+                self.stop_desktop_mouse_buttons(pid);
+                self.game_keys.desktop_error.insert(
+                    pid,
+                    format!(
+                        "Change or disable the global shortcut {label} before using these keys."
+                    ),
+                );
+                continue;
+            }
+            if self
+                .game_keys
+                .linked
+                .iter()
+                .any(|s| s.active() && s.config.overlaps(&config))
+            {
+                self.stop_desktop_mouse_buttons(pid);
+                continue;
+            }
+            let same = self
+                .game_keys
+                .desktop
+                .get(&pid)
+                .is_some_and(|s| s.profile == profile && s.config == config);
+            if same {
+                needs_poll = true;
+                if due && let Some(session) = self.game_keys.desktop.get_mut(&pid) {
+                    match session.poll() {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.game_keys.desktop.remove(&pid);
+                        }
+                        Err(e) => {
+                            self.game_keys.desktop.remove(&pid);
+                            self.key_session_failed(e);
+                        }
+                    }
+                }
+                continue;
+            }
+            self.stop_desktop_mouse_buttons(pid);
+            if self.game_keys.release_error.is_some() {
+                break;
+            }
+            if !due {
+                needs_poll = true;
+                continue;
+            }
+            match crate::game_input::DesktopSession::start(pid, profile, config) {
+                Ok(session) => {
+                    self.game_keys.desktop.insert(pid, session);
+                    self.game_keys.desktop_error.remove(&pid);
+                    needs_poll = true;
+                }
+                Err(e) => {
+                    self.game_keys.desktop_error.insert(pid, format!("{e:#}"));
+                }
+            }
+        }
+        if due {
+            self.game_keys.desktop_check = Some(Instant::now());
+        }
+        if needs_poll || !self.game_keys.desktop.is_empty() {
+            ctx.request_repaint_after(delay);
         }
     }
     fn local_links_paused(&self) -> bool {
@@ -1340,6 +1520,7 @@ impl App {
         self.poll_keyboard_blocks(ctx);
         self.poll_pad_test(ctx);
         self.poll_linked_keys(ctx);
+        self.poll_desktop_mouse_buttons(ctx);
         let Some(s) = self.game_keys.armed.as_ref() else {
             return;
         };
@@ -1480,8 +1661,85 @@ impl App {
             }
         }
     }
+    fn desktop_button_playback_section(
+        &mut self,
+        ui: &mut Ui,
+        p: &Product,
+        profile: &str,
+        config: &Config,
+    ) {
+        let mut enabled = self.desktop_mouse_buttons_enabled(p.pid);
+        let paused = self.desktop_mouse_buttons_paused();
+        let connected = self.hardware.connected.contains(&p.pid);
+        let preview = self.catalog_preview(p.pid);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    tr("Active across desktop (follows active profile)"),
+                )
+                .changed()
+            {
+                self.game_keys.desktop_error.remove(&p.pid);
+                if self.set_desktop_mouse_buttons_enabled(p.pid, enabled) {
+                    if !enabled {
+                        self.stop_desktop_mouse_buttons(p.pid);
+                    } else if paused {
+                        self.set_desktop_mouse_buttons_paused(false);
+                    }
+                    self.game_keys.desktop_check = None;
+                }
+            }
+            if enabled {
+                let toggle = if paused { tr("Resume") } else { tr("Pause") };
+                if command(ui, toggle).clicked() {
+                    self.game_keys.desktop_error.remove(&p.pid);
+                    self.game_keys.release_error = None;
+                    if self.set_desktop_mouse_buttons_paused(!paused) {
+                        if !paused {
+                            self.stop_all_desktop_mouse_buttons();
+                        }
+                        self.game_keys.desktop_check = None;
+                    }
+                }
+            }
+        });
+        caption(
+            ui,
+            tr(
+                "Applies this mouse’s custom button assignments everywhere on Windows and updates automatically when you switch profiles.",
+            ),
+        );
+        if enabled {
+            if paused {
+                ui.colored_label(
+                    Color32::from_rgb(243, 185, 76),
+                    tr("Desktop buttons · Paused"),
+                );
+            } else if self.foreground_inputs(p.pid) {
+                caption(ui, tr("Desktop buttons · Overridden by Linked Game"));
+            } else if self.desktop_buttons_running(p.pid) {
+                ui.colored_label(GREEN, trf!("Desktop buttons · {0} · On", profile));
+            } else if connected && !preview && !config.needs_filter() {
+                caption(
+                    ui,
+                    trf!("Desktop buttons · {0} · Ready (default buttons)", profile),
+                );
+            } else if let Some(err) = self.game_keys.desktop_error.get(&p.pid).cloned() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, notice(&err));
+                    if command(ui, tr("Retry")).clicked() {
+                        self.game_keys.desktop_error.remove(&p.pid);
+                        self.game_keys.release_error = None;
+                        self.game_keys.desktop_check = None;
+                    }
+                });
+            }
+        }
+    }
     pub(in crate::ui) fn key_session_card(&mut self, ui: &mut Ui, p: &Product) {
         let mouse = crate::game_keys::assignments::mouse(p);
+        let desktop_mouse = mouse && crate::game_input::DesktopSession::supported();
         if self.game_keys.tester.is_some()
             || !(mouse || matches!(p.family, "Keyboard" | "Keypad" | "Laptop"))
         {
@@ -1489,17 +1747,14 @@ impl App {
         }
         let set = self.library.products.get(&p.model);
         let config = match Config::reviewed(p, set, &self.library.macros) {
-            Ok(c) if c.empty() && c.skipped().is_empty() => return,
+            Ok(c) if c.empty() && c.skipped().is_empty() && !desktop_mouse => return,
             Ok(c) => c,
             Err(e) => {
                 caption(ui, trf!("Local key playback · {0}", notice(e.to_string())));
                 return;
             }
         };
-        let Some(set) = set else {
-            return;
-        };
-        let profile = set.selected.clone();
+        let profile = set.map_or_else(|| "Default".to_owned(), |s| s.selected.clone());
         let content = |ui: &mut Ui| {
             heading(
                 ui,
@@ -1509,6 +1764,24 @@ impl App {
                     tr("Local key playback")
                 },
             );
+            if desktop_mouse {
+                self.desktop_button_playback_section(ui, p, &profile, &config);
+                if !config.assigned().is_empty() {
+                    let count = config.assigned().len();
+                    CollapsingHeader::new(trf!("Key assignments  ·  {0}", count))
+                        .id_salt(("desktop-assignments", p.pid))
+                        .default_open(count <= 6)
+                        .show(ui, |ui| {
+                            for label in config.assigned() {
+                                ui.label(labels::assignment(label));
+                            }
+                        });
+                }
+                if config.empty() && config.skipped().is_empty() {
+                    return;
+                }
+                ui.separator();
+            }
             if !self.game_keys.linked.is_empty() || self.game_keys.release_error.is_some() {
                 self.linked_key_status(ui);
                 return;
@@ -1517,7 +1790,7 @@ impl App {
                 self.game_key_status(ui);
                 return;
             }
-            if !config.assigned().is_empty() {
+            if !desktop_mouse && !config.assigned().is_empty() {
                 let count = config.assigned().len();
                 CollapsingHeader::new(trf!("Key assignments  ·  {0}", count))
                     .default_open(count <= 6)

@@ -1523,3 +1523,86 @@ fn stopping_game_mode_without_a_readback_revokes_only_the_matching_rule() {
         }
     }
 }
+
+#[test]
+fn deathadder_essential_local_switch_applies_polling_brightness_and_monochrome_effect()
+-> Result<()> {
+    use crate::product::{Preference, Profiles, preference_key};
+    let pid = 0x006e;
+    let unit = Unit::new(pid, b"mouse", 1);
+    let mut profiles = Profiles::default();
+    profiles.entries.insert("Gaming1".into(), Default::default());
+    profiles.selected = "Gaming1".into();
+    let logo = Control::Brightness {
+        tx: 0x3f,
+        extended: true,
+        zone: 4,
+    };
+    let wheel = Control::Brightness {
+        tx: 0x3f,
+        extended: true,
+        zone: 1,
+    };
+    let polling = Control::Polling(0);
+    let settings = profiles
+        .settings
+        .entry("Gaming1".into())
+        .or_default()
+        .entry(pid)
+        .or_default();
+    settings.insert(setting_key(polling), Value::Polling(1000));
+    settings.insert(setting_key(logo), Value::Brightness(80));
+    settings.insert(setting_key(wheel), Value::Brightness(40));
+    profiles
+        .preferences
+        .entry("Gaming1".into())
+        .or_default()
+        .insert(
+            preference_key("Lighting", "Effects", "Quick Effect"),
+            Preference::Choice("Breathing".into()),
+        );
+
+    let rate = Request::local_polling_activation(unit, None, Some(&profiles)).unwrap();
+    assert_eq!(rate.rules.desktop_polling, Some(1000));
+
+    let req = Request::from_local_selection(unit, None, Some(&profiles), &[], None).unwrap();
+    let logo_fx = Control::Effect {
+        tx: 0x3f,
+        zone: 4,
+        mask: 0b110,
+    };
+    let wheel_fx = Control::Effect {
+        tx: 0x3f,
+        zone: 1,
+        mask: 0b110,
+    };
+    let mut current = vec![
+        (polling, Ok(Value::Polling(500))),
+        (logo, Ok(Value::Brightness(255))),
+        (wheel, Ok(Value::Brightness(255))),
+        (logo_fx, Ok(Value::Effect(1, [0, 255, 0]))),
+        (wheel_fx, Ok(Value::Effect(1, [0, 255, 0]))),
+    ];
+    let mut writes = Vec::new();
+    let count = req.run(
+        |_| false,
+        |change| {
+            if let Some(c) = change {
+                writes.push((c.control, c.next));
+                for (ctrl, val) in &mut current {
+                    if *ctrl == c.control {
+                        *val = Ok(c.next);
+                    }
+                }
+            }
+            Ok(current.clone())
+        },
+    )?;
+    assert_eq!(count, 5);
+    assert!(writes.contains(&(polling, Value::Polling(1000))));
+    assert!(writes.contains(&(logo, Value::Brightness(80))));
+    assert!(writes.contains(&(wheel, Value::Brightness(40))));
+    assert!(writes.contains(&(logo_fx, Value::Effect(2, [0, 255, 0]))));
+    assert!(writes.contains(&(wheel_fx, Value::Effect(2, [0, 255, 0]))));
+    Ok(())
+}

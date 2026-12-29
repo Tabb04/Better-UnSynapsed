@@ -21,7 +21,8 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_APPS, VK_F4, VK_LWIN, VK_RWIN, VK_SPACE, VK_TAB,
+            GetAsyncKeyState, VK_APPS, VK_F4, VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RWIN, VK_SPACE,
+            VK_TAB, VK_XBUTTON1, VK_XBUTTON2,
         },
         WindowsAndMessaging::*,
     },
@@ -80,8 +81,7 @@ enum Exit {
     OutputFailed(u8),
 }
 struct Filter {
-    target: Target,
-    process: u32,
+    target: Option<(Target, u32)>,
     codes: Vec<(u16, u8)>,
     keys: State,
     block: Block,
@@ -103,11 +103,11 @@ impl Filter {
     }
     fn active(&mut self) -> bool {
         self.exit.is_none()
-            && self.observe(
-                crate::foreground::interactive()
-                    && self.target.focused()
-                    && owner(self.target.window) == self.process,
-            )
+            && self.observe(crate::foreground::interactive() && {
+                self.target.as_ref().is_none_or(|(target, process)| {
+                    target.focused() && owner(target.window) == *process
+                })
+            })
     }
     fn observe(&mut self, focused: bool) -> bool {
         // A callback may pass a release to an overlay that is gone by
@@ -293,6 +293,9 @@ impl Guard {
     pub(super) fn start(target: &Target, config: &Config) -> Result<Self> {
         on_user_desktop(|| Self::install(target, config))
     }
+    pub(super) fn start_desktop(config: &Config) -> Result<Self> {
+        on_user_desktop(|| Self::install_desktop(config))
+    }
     fn install(target: &Target, config: &Config) -> Result<Self> {
         let mouse = config.sources().any(|&k| Button::source(k));
         let codes = config
@@ -306,15 +309,48 @@ impl Guard {
             "The game lost focus"
         );
         let keyboard = !codes.is_empty() || config.block != Block::default();
-        let mut filter = Filter {
-            target: target.clone(),
-            process,
+        let filter = Filter {
+            target: Some((target.clone(), process)),
             codes,
             keys: State::open(config, target)?,
             block: config.block,
             stopped: Held::default(),
             exit: None,
         };
+        Self::install_filter(
+            filter,
+            keyboard,
+            mouse,
+            "Local key playback couldn't start in this game.",
+        )
+    }
+    fn install_desktop(config: &Config) -> Result<Self> {
+        let mouse = config.sources().any(|&k| Button::source(k));
+        ensure!(
+            mouse && config.sources().all(|&k| Button::source(k)),
+            "Desktop button playback only supports mouse buttons."
+        );
+        let filter = Filter {
+            target: None,
+            codes: Vec::new(),
+            keys: State::open_desktop(config)?,
+            block: Block::default(),
+            stopped: Held::default(),
+            exit: None,
+        };
+        Self::install_filter(
+            filter,
+            false,
+            mouse,
+            "Desktop button playback couldn't start.",
+        )
+    }
+    fn install_filter(
+        mut filter: Filter,
+        keyboard: bool,
+        mouse: bool,
+        start_error: &'static str,
+    ) -> Result<Self> {
         let (start, wait) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::sync_channel(1);
         let thread = thread::Builder::new().name("game-keys".into()).spawn(
@@ -368,6 +404,23 @@ impl Guard {
                         filter.stopped = blocking::pressed_shortcuts(filter.block.keys(), down);
                     });
                 }
+                if mouse {
+                    FILTER.with(|state| {
+                        let mut state = state.borrow_mut();
+                        let filter = state.as_mut().unwrap();
+                        for (button, vk) in [
+                            (Button::Right, VK_RBUTTON),
+                            (Button::Middle, VK_MBUTTON),
+                            (Button::Back, VK_XBUTTON1),
+                            (Button::Forward, VK_XBUTTON2),
+                        ] {
+                            let usage = button as u8;
+                            if filter.keys.routing.applies(usage) && down(vk) {
+                                filter.keys.inherited.insert(usage);
+                            }
+                        }
+                    });
+                }
                 let _ = start.send(());
                 let mut heartbeat = Instant::now();
                 let mut msg = MSG::default();
@@ -414,7 +467,7 @@ impl Guard {
         };
         if wait.recv_timeout(Duration::from_secs(1)).is_err() {
             guard.finish()?;
-            bail!("Local key playback couldn't start in this game.");
+            bail!("{start_error}");
         }
         Ok(guard)
     }
@@ -649,11 +702,13 @@ mod tests {
     }
     fn listener() -> Filter {
         Filter {
-            target: Target {
-                app: "Strategy".into(),
-                window: 0,
-            },
-            process: 0,
+            target: Some((
+                Target {
+                    app: "Strategy".into(),
+                    window: 0,
+                },
+                0,
+            )),
             codes: vec![(0x1e, 4), (0x20, 7)],
             keys: State::new(&Config {
                 pairs: vec![[4, 7]],
@@ -854,4 +909,52 @@ fn unconfigured_buttons_and_motion_are_never_intercepted() {
             Change::Pass
         );
     }
+}
+
+#[test]
+fn deathadder_essential_006e_turbo_profile_compiles_for_desktop_playback() -> Result<()> {
+    use crate::{
+        bindings::{ActionKind, Binding},
+        catalog::PRODUCTS,
+        product::{Assignment, Profiles},
+    };
+    let p = &PRODUCTS[&0x006e];
+    let mut set = Profiles::default();
+    set.entries.insert("Lavoro".into(), Default::default());
+    set.entries.insert("Gaming1".into(), Default::default());
+    set.selected = "Lavoro".into();
+    let work = Config::reviewed(p, Some(&set), &[])?;
+    assert!(!work.needs_filter());
+
+    set.selected = "Gaming1".into();
+    let gaming = &mut set.entries.get_mut("Gaming1").unwrap()[0];
+    gaming.insert(
+        "Button4".into(),
+        Assignment {
+            binding: Binding {
+                value: 1,
+                count: 20,
+                ..Binding::new(ActionKind::TurboMouse)
+            },
+            name: None,
+        },
+    );
+    gaming.insert(
+        "Button5".into(),
+        Assignment {
+            binding: Binding {
+                value: 2,
+                count: 20,
+                ..Binding::new(ActionKind::TurboMouse)
+            },
+            name: None,
+        },
+    );
+    let cfg = Config::reviewed(p, Some(&set), &[])?;
+    assert!(cfg.needs_filter());
+    assert!(cfg.uses(Button::Back as u8));
+    assert!(cfg.uses(Button::Forward as u8));
+    assert!(!cfg.uses(Button::Right as u8));
+    assert!(DesktopSession::start(0x006e, "Gaming1".into(), cfg).is_err());
+    Ok(())
 }

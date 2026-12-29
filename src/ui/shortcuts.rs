@@ -53,6 +53,10 @@ pub(super) enum Destination {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scene: Option<(crate::studio::Output, String)>,
     },
+    LocalProfile {
+        model: u16,
+        name: String,
+    },
     Cycle {
         model: u16,
         backward: bool,
@@ -151,6 +155,11 @@ impl Link {
                     && match &e.action {
                         Destination::Profile { slot, scene, .. } => {
                             slot.id > 0 && scene.as_ref().is_none_or(|(_, s)| !s.trim().is_empty())
+                        }
+                        Destination::LocalProfile { model, name } => {
+                            PRODUCTS.contains_key(model)
+                                && !name.trim().is_empty()
+                                && name.len() <= 512
                         }
                         Destination::Hypershift { pid } => e.chord.mods == 0 && keypad_target(*pid),
                         Destination::Keymap { pid, slot, action } => {
@@ -698,6 +707,33 @@ impl App {
             self.save_global_links(links);
         }
     }
+    pub(super) fn follow_local_profile_shortcut(
+        &mut self,
+        model: u16,
+        old: &str,
+        new: Option<&str>,
+    ) {
+        let mut links = self.global_links().to_vec();
+        let before = links.clone();
+        links.retain_mut(|link| {
+            let Destination::LocalProfile {
+                model: target,
+                name,
+            } = &mut link.action
+            else {
+                return true;
+            };
+            if *target != model || name != old {
+                return true;
+            }
+            let Some(next) = new else { return false };
+            next.clone_into(name);
+            true
+        });
+        if links != before {
+            self.save_global_links(links);
+        }
+    }
     fn backlight_pid(&self, model: u16) -> Option<u16> {
         let mut matches = self.hardware.connected.iter().copied().filter(|&pid| {
             PRODUCTS.get(&pid).is_some_and(|p| p.model == model) && backlight::supported(pid)
@@ -709,6 +745,7 @@ impl App {
         use Destination::*;
         let choices = self.stored_choices();
         let mut items = vec![];
+        let mut cycled = BTreeSet::new();
         for model in choices.iter().map(|s| s.model).collect::<BTreeSet<_>>() {
             let name = games::device_name(model);
             for s in choices.iter().filter(|s| s.model == model) {
@@ -722,11 +759,56 @@ impl App {
                 ));
             }
             if choices.iter().filter(|s| s.model == model).count() > 1 {
+                cycled.insert(model);
                 for backward in [false, true] {
                     items.push((
                         Cycle { model, backward },
                         format!(
                             "{name} · {}",
+                            if backward {
+                                tr("Cycle down")
+                            } else {
+                                tr("Cycle up")
+                            }
+                        ),
+                    ));
+                }
+            }
+        }
+        for pid in desktop::device_pids(&self.hardware) {
+            let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated()) else {
+                continue;
+            };
+            if !self.local_controls(p) {
+                continue;
+            }
+            let Some(set) = self.library.products.get(&p.model) else {
+                continue;
+            };
+            let device = games::device_name(p.model);
+            let local_names: Vec<&String> = set
+                .entries
+                .keys()
+                .filter(|n| self.catalog_selection(p, n).is_none())
+                .collect();
+            for profile in &local_names {
+                items.push((
+                    LocalProfile {
+                        model: p.model,
+                        name: (*profile).clone(),
+                    },
+                    trf!("{0} · {1} · Local", device, profile),
+                ));
+            }
+            if set.entries.len() > 1 && cycled.insert(p.model) {
+                for backward in [false, true] {
+                    items.push((
+                        Cycle {
+                            model: p.model,
+                            backward,
+                        },
+                        format!(
+                            "{device} · {}",
                             if backward {
                                 tr("Cycle down")
                             } else {
@@ -909,6 +991,23 @@ impl App {
                     selected.origin = switching::Origin::Shortcut(target, title);
                 }
                 found
+            }
+            LocalProfile { model, name } => {
+                if let Some(pid) = self.hardware.profile_connection(model)
+                    && let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated())
+                    && self.local_controls(p)
+                    && self
+                        .library
+                        .products
+                        .get(&model)
+                        .is_some_and(|set| set.entries.contains_key(&name))
+                {
+                    self.select_catalog_profile(p, &name);
+                } else {
+                    self.msg = "Shortcut unavailable. Check the connected device and saved profile."
+                        .into();
+                }
+                return;
             }
             Mixer(id) => {
                 self.choose_mixer_preset(id);
@@ -1402,6 +1501,9 @@ impl App {
                     Destination::Profile { model, slot, .. } => {
                         trf!("{0} · Slot {1} · Unavailable", games::device_name(*model), slot.id)
                     }
+                    Destination::LocalProfile { model, name } => {
+                        trf!("{0} · {1} · Unavailable", games::device_name(*model), name)
+                    }
                     Destination::Sensitivity { model, action } => sensitivity::label(*model, *action),
                     Destination::WheelButton(button) => button.label(),
                     Destination::Mic(action) => tr(action.name()).into(),
@@ -1838,7 +1940,11 @@ impl Destination {
     }
 
     fn device_shortcut(&self) -> bool {
-        self.lighting_only() || matches!(self, Self::Profile { .. } | Self::Cycle { .. })
+        self.lighting_only()
+            || matches!(
+                self,
+                Self::Profile { .. } | Self::LocalProfile { .. } | Self::Cycle { .. }
+            )
     }
 
     #[cfg(target_os = "linux")]
@@ -1853,7 +1959,9 @@ impl Destination {
             Self::MouseButton6 { .. } => Some(Kind::Mouse),
             Self::Launch(_) => Some(Kind::Launch),
             Self::Text(_) => Some(Kind::Text),
-            Self::Profile { .. } | Self::Cycle { .. } => Some(Kind::Profile),
+            Self::Profile { .. } | Self::LocalProfile { .. } | Self::Cycle { .. } => {
+                Some(Kind::Profile)
+            }
             Self::Room(_)
             | Self::Lighting { .. }
             | Self::Backlight { .. }
@@ -2303,5 +2411,58 @@ mod tests {
         };
         assert!(Link::valid(std::slice::from_ref(&l)));
         assert!(!Link::valid(&[l.clone(), l]));
+    }
+    #[test]
+    fn local_profile_shortcuts_and_cycling_work_for_no_obm_mouse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        let pid = 0x006e;
+        app.hardware.discovered(Ok(vec![pid]));
+        let set = app.library.products.entry(pid).or_default();
+        set.entries.clear();
+        set.entries.insert("Gaming1".into(), Default::default());
+        set.entries.insert("Lavoro".into(), Default::default());
+        set.selected = "Lavoro".into();
+
+        let actions = app.destinations();
+        assert!(actions.iter().any(|(d, _)| {
+            *d == Destination::LocalProfile {
+                model: pid,
+                name: "Gaming1".into(),
+            }
+        }));
+        assert!(actions.iter().any(|(d, _)| {
+            *d == Destination::Cycle {
+                model: pid,
+                backward: false,
+            }
+        }));
+
+        let link = Link {
+            chord: Chord {
+                usage: 104,
+                mods: 0,
+            },
+            enabled: true,
+            action: Destination::LocalProfile {
+                model: pid,
+                name: "Gaming1".into(),
+            },
+        };
+        assert!(Link::valid(std::slice::from_ref(&link)));
+        assert!(app.save_global_links(vec![link]));
+        app.follow_local_profile_shortcut(pid, "Gaming1", Some("FPS"));
+        assert!(matches!(
+            &app.global_links()[0].action,
+            Destination::LocalProfile { model, name } if *model == pid && name == "FPS"
+        ));
+        app.follow_local_profile_shortcut(pid, "FPS", None);
+        assert!(app.global_links().is_empty());
+
+        app.cycle_profiles(pid, false);
+        assert_eq!(app.library.products[&pid].selected, "Gaming1");
+        app.cycle_profiles(pid, true);
+        assert_eq!(app.library.products[&pid].selected, "Lavoro");
     }
 }

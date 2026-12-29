@@ -86,6 +86,7 @@ impl App {
         self.follow_restore_settings(model, old, new);
         self.follow_active_profile(model, old, new);
         self.follow_startup_profile(model, old, new);
+        self.follow_local_profile_shortcut(model, old, new);
         let mut games = self.game_links().clone();
         for game in games.values_mut() {
             follow(game, model, old, new);
@@ -434,6 +435,7 @@ impl App {
     /// success merely because the owner's handle was already consumed.
     pub(in crate::ui) fn stop_foreground_inputs_for_exit(&mut self) -> bool {
         self.stop_local_keys();
+        self.stop_all_desktop_mouse_buttons();
         self.end_pad_test();
         self.retain_linked_inputs(|_, _| false);
         self.game_keys.release_error.is_none()
@@ -526,6 +528,7 @@ impl App {
         if self.game_keys.armed.as_ref().is_some_and(belongs) {
             self.stop_local_keys();
         }
+        self.stop_desktop_mouse_buttons(pid);
         if self.game_keys.tester.as_ref().is_some_and(|t| t.pid == pid) {
             self.end_pad_test();
         }
@@ -620,6 +623,24 @@ impl App {
                     })
                     .collect::<Vec<_>>();
                 if !conflicts.into_iter().all(|pid| self.stop_playback(pid)) {
+                    self.game_keys.failed_link = Some(s.game.clone());
+                    continue;
+                }
+                let desktop_conflicts = self
+                    .game_keys
+                    .desktop
+                    .iter()
+                    .filter_map(|(&pid, session)| {
+                        (pid == s.pid
+                            || s.config.includes(pid)
+                            || session.config.overlaps(&s.config))
+                        .then_some(pid)
+                    })
+                    .collect::<Vec<_>>();
+                for pid in desktop_conflicts {
+                    self.stop_desktop_mouse_buttons(pid);
+                }
+                if self.game_keys.release_error.is_some() {
                     self.game_keys.failed_link = Some(s.game.clone());
                     continue;
                 }

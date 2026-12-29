@@ -359,6 +359,9 @@ impl App {
                     format!("{device} · {profile}")
                 }
             }
+            Destination::LocalProfile { model, name } => {
+                trf!("{0} · {1} · Local", games::device_name(*model), name)
+            }
             Destination::Mic(action) => tr(action.name()).into(),
             Destination::Speakers(action) => self.sound_title(*action),
             Destination::Mixer(id) => self.mixer_shortcut_name(*id),

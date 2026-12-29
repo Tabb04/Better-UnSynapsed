@@ -293,6 +293,12 @@ impl State {
         state.routing = assignments::Routing::begin(target, config)?;
         Ok(state)
     }
+    #[cfg(windows)]
+    fn open_desktop(config: &Config) -> Result<Self> {
+        let mut state = Self::new(config);
+        state.routing = assignments::Routing::begin_desktop(config)?;
+        Ok(state)
+    }
     fn change(&mut self, usage: u8, down: bool) -> Change {
         // The application received the press before this listener started.
         // Never turn a repeat into a new pair or assignment, or swallow its up.
@@ -372,6 +378,106 @@ impl std::fmt::Display for ReleaseError {
 impl std::error::Error for ReleaseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.source()
+    }
+}
+
+/// Desktop-wide local mouse button playback for the currently active profile.
+/// Runs across Windows without requiring a focused Linked Game executable.
+pub struct DesktopSession {
+    pub pid: u16,
+    pub profile: String,
+    pub config: Config,
+    #[cfg(windows)]
+    guard: Option<platform::Guard>,
+    #[cfg(windows)]
+    claim: Option<claims::Claim>,
+}
+
+impl DesktopSession {
+    pub fn supported() -> bool {
+        cfg!(windows)
+    }
+
+    pub fn start(pid: u16, profile: String, config: Config) -> Result<Self> {
+        ensure!(
+            config.needs_filter(),
+            "Assign a custom mouse button action first"
+        );
+        #[cfg(windows)]
+        {
+            ensure!(
+                !unsynapsed_engine::TEST_SUPPORT,
+                "Local input is unavailable in test builds"
+            );
+            let claim = claims::Claim::foreground(&config)?;
+            let guard = platform::Guard::start_desktop(&config)?;
+            Ok(Self {
+                pid,
+                profile,
+                config,
+                guard: Some(guard),
+                claim: Some(claim),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, profile, config);
+            anyhow::bail!("Desktop-wide local button playback is currently supported on Windows.")
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.guard.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn poll(&mut self) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            let Some(guard) = self.guard.as_mut() else {
+                return Ok(false);
+            };
+            match guard.running().map_err(ReleaseError) {
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    self.guard = None;
+                    self.claim = None;
+                    Ok(false)
+                }
+                Err(error) => {
+                    self.guard = None;
+                    self.claim = None;
+                    Err(error.into())
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(false)
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let _claim = self.claim.take();
+            if let Some(mut guard) = self.guard.take() {
+                guard.finish().map_err(ReleaseError)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DesktopSession {
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 

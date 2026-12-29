@@ -146,6 +146,10 @@ struct Preferences {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     games: crate::games::Games,
     pause_linked_inputs: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    desktop_mouse_buttons: std::collections::BTreeSet<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pause_desktop_mouse_buttons: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     global: Vec<shortcuts::Link>,
     #[serde(skip_serializing_if = "MixerBank::pristine")]
@@ -225,6 +229,8 @@ impl Default for Preferences {
             scenes: BTreeMap::new(),
             games: Default::default(),
             pause_linked_inputs: false,
+            desktop_mouse_buttons: Default::default(),
+            pause_desktop_mouse_buttons: false,
             global: Vec::new(),
             mixer: MixerBank::default(),
             speaker_pairs: Default::default(),
@@ -1151,6 +1157,33 @@ impl App {
     pub(in crate::ui) fn pause_linked_inputs(&mut self, paused: bool) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.pause_linked_inputs = paused;
+        self.store_preferences(next)
+    }
+    pub(in crate::ui) fn desktop_mouse_buttons_enabled(&self, pid: u16) -> bool {
+        self.desk.prefs.data.desktop_mouse_buttons.contains(&pid)
+    }
+    pub(in crate::ui) fn desktop_mouse_buttons_pids(&self) -> &std::collections::BTreeSet<u16> {
+        &self.desk.prefs.data.desktop_mouse_buttons
+    }
+    pub(in crate::ui) fn set_desktop_mouse_buttons_enabled(
+        &mut self,
+        pid: u16,
+        enabled: bool,
+    ) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        if enabled {
+            next.desktop_mouse_buttons.insert(pid);
+        } else {
+            next.desktop_mouse_buttons.remove(&pid);
+        }
+        self.store_preferences(next)
+    }
+    pub(in crate::ui) fn desktop_mouse_buttons_paused(&self) -> bool {
+        self.desk.prefs.data.pause_desktop_mouse_buttons
+    }
+    pub(in crate::ui) fn set_desktop_mouse_buttons_paused(&mut self, paused: bool) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.pause_desktop_mouse_buttons = paused;
         self.store_preferences(next)
     }
     pub(in crate::ui) fn save_input_approvals(

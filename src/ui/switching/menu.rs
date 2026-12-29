@@ -87,12 +87,42 @@ impl App {
                 && self.local_controls(p)
                 && let Some(set) = self.library.products.get(&p.model)
             {
+                let mouse_local = crate::game_keys::assignments::mouse(p);
                 for name in set
                     .entries
                     .keys()
                     .filter(|n| self.catalog_selection(p, n).is_none())
                 {
-                    local(name);
+                    let checked = live == Some(name)
+                        || (live.is_none()
+                            && mouse_local
+                            && set.onboard.is_empty()
+                            && &set.selected == name);
+                    items.push(Item {
+                        title: trf!("{0} · Local", name),
+                        action: Action::Local(name.clone()),
+                        checked,
+                        ..row.clone()
+                    });
+                }
+                if mouse_local && crate::game_input::DesktopSession::supported() {
+                    let enabled = self.desktop_mouse_buttons_enabled(pid);
+                    let paused = self.desktop_mouse_buttons_paused();
+                    let title = if !enabled {
+                        tr("Enable desktop button playback")
+                    } else if paused {
+                        tr("Desktop buttons · Paused (Resume)")
+                    } else if self.desktop_buttons_running(pid) {
+                        tr("Desktop buttons · Active (Pause)")
+                    } else {
+                        tr("Desktop buttons · Ready (Pause)")
+                    };
+                    items.push(Item {
+                        title: title.into(),
+                        action: Action::ToggleDesktopButtons,
+                        checked: enabled && !paused,
+                        ..row.clone()
+                    });
                 }
             }
         }
@@ -128,6 +158,12 @@ impl App {
                 WIRED | DONGLE => self.go(Screen::Customize),
                 DOCK => self.go(Screen::Pairing),
                 _ => self.open_product(pid),
+            }
+            return;
+        }
+        if choice.action == Action::ToggleDesktopButtons {
+            if !self.closing && !self.exit_after_io && self.load_error.is_none() {
+                self.toggle_desktop_mouse_buttons(pid);
             }
             return;
         }
@@ -181,7 +217,7 @@ impl App {
                 }
             }
             Action::Local(name) => self.select_catalog_profile(&PRODUCTS[&pid], &name),
-            Action::Open => unreachable!(),
+            Action::Open | Action::ToggleDesktopButtons => unreachable!(),
         }
         self.switching.tray_request = self.pending;
     }
@@ -304,5 +340,40 @@ mod tests {
         app.pid = WIRED;
         app.choose_tray_item(mouse);
         assert!(app.pending.is_none() && app.desk.message.is_some());
+    }
+    #[test]
+    fn tray_lists_local_profiles_and_desktop_button_toggle_for_006e() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        let pid = 0x006e;
+        app.hardware.discovered(Ok(vec![pid]));
+        let set = app.library.products.entry(pid).or_default();
+        set.entries.insert("Gaming1".into(), Default::default());
+        set.selected = "Gaming1".into();
+        let items = app.tray_items();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.pid == pid && i.action == Action::Local("Gaming1".into()) && i.checked)
+        );
+        if crate::game_input::DesktopSession::supported() {
+            let toggle = items
+                .iter()
+                .find(|i| i.pid == pid && i.action == Action::ToggleDesktopButtons)
+                .cloned()
+                .unwrap();
+            assert!(!toggle.checked);
+            app.choose_tray_item(toggle);
+            assert!(app.desktop_mouse_buttons_enabled(pid) && !app.desktop_mouse_buttons_paused());
+            let pause = app
+                .tray_items()
+                .into_iter()
+                .find(|i| i.pid == pid && i.action == Action::ToggleDesktopButtons)
+                .unwrap();
+            assert!(pause.checked);
+            app.choose_tray_item(pause);
+            assert!(app.desktop_mouse_buttons_paused());
+        }
     }
 }

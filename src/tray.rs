@@ -3,6 +3,7 @@ pub(crate) enum Action {
     Open,
     Stored(crate::model::Slot),
     Local(String),
+    ToggleDesktopButtons,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

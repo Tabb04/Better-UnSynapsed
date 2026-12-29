@@ -395,6 +395,9 @@ impl Config {
     pub fn uses(&self, u: u8) -> bool {
         self.sources().any(|&k| k == u)
     }
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.sources().any(|&k| other.uses(k))
+    }
 }
 #[derive(Default)]
 pub(super) struct Routing {
@@ -415,6 +418,23 @@ impl Routing {
                     table.actions.clone(),
                     target.clone(),
                     c.sources().copied().collect(),
+                    table.layered_actions.clone(),
+                )?)
+            } else {
+                None
+            },
+            ..Default::default()
+        })
+    }
+    #[cfg(windows)]
+    pub(super) fn begin_desktop(c: &Config) -> Result<Self> {
+        let table = &c.assignments;
+        Ok(Self {
+            outputs: table.routing.clone(),
+            layered: !table.layered_actions.is_empty(),
+            playback: if !table.actions.is_empty() && !table.is_empty() {
+                Some(OutputBank::start_desktop(
+                    table.actions.clone(),
                     table.layered_actions.clone(),
                 )?)
             } else {

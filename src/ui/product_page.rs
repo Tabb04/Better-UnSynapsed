@@ -3344,7 +3344,17 @@ impl App {
                 }
                 caption(
                     ui,
-                    if p.family == "Mouse" {
+                    if p.family == "Mouse" && crate::game_input::DesktopSession::supported() {
+                        if app.desktop_mouse_buttons_enabled(p.pid) {
+                            tr(
+                                "Save updates this profile and applies immediately while Desktop button playback is enabled.",
+                            )
+                        } else {
+                            tr(
+                                "Save here, then enable Desktop button playback or Linked Games in Customize.",
+                            )
+                        }
+                    } else if p.family == "Mouse" {
                         tr("Save here, then enable Local button playback in Customize for the selected game.")
                     } else {
                         tr("Save here, then enable Local key playback in Customize for the selected game.")

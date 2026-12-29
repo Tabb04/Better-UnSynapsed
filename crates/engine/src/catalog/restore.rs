@@ -34,6 +34,9 @@ pub enum Target {
         enabled: Option<bool>,
         preset: Option<bands::Bank>,
     },
+    /// Monochrome fixed-LED effect ID (1 = Static, 2 = Breathing), resolved
+    /// against the device's reported color on explicit local profile switch.
+    FixedEffect(u8),
 }
 impl Target {
     fn resolve(self, control: Control, current: Value) -> Result<Value> {
@@ -48,6 +51,12 @@ impl Target {
                 // A route with no audible switch must never write that bit.
                 bank.enabled = live.enabled.map(|state| enabled.unwrap_or(state));
                 Ok(Value::BandEq(bank))
+            }
+            Self::FixedEffect(id) => {
+                let Value::Effect(1 | 2, color) = current else {
+                    anyhow::bail!("Unknown previous lighting effect");
+                };
+                Ok(Value::Effect(id, color))
             }
         }
     }
@@ -523,6 +532,148 @@ impl Request {
             zones: BTreeMap::new(),
             slot,
         })
+    }
+
+    /// Polling activation for an explicit local profile selection on a
+    /// single-slot or no-OBM device. Applies the selected profile's saved
+    /// polling rate even before a prior reconnect receipt exists.
+    pub fn local_polling_activation(
+        unit: Unit,
+        saved: Option<&Saved>,
+        profiles: Option<&crate::product::Profiles>,
+    ) -> Option<Self> {
+        let mut request = Self::polling_activation(unit, None, saved, profiles)?;
+        if request.rules.desktop_polling.is_none()
+            && let Some(p) = PRODUCTS.get(&unit.pid)
+            && let Some(set) = profiles
+            && let Some(fields) = set
+                .settings
+                .get(&set.selected)
+                .and_then(|s| s.get(&unit.pid))
+        {
+            let mut rates = p.controls.iter().copied().filter_map(|c| {
+                if !c.switchable_polling(unit.pid) {
+                    return None;
+                }
+                let Value::Polling(hz) = *fields.get(&setting_key(c))? else {
+                    return None;
+                };
+                (c.rates_for(unit.pid).contains(&hz) || polling::saved_rate(unit.pid, hz))
+                    .then_some(hz)
+            });
+            if let Some(hz) = rates.next()
+                && rates.all(|other| other == hz)
+            {
+                request.rules.desktop_polling = Some(hz);
+            }
+        }
+        Some(request)
+    }
+
+    /// Apply saved Polling Rate and Lighting settings when explicitly
+    /// switching local profiles on a single-slot or no-OBM device.
+    pub fn from_local_selection(
+        unit: Unit,
+        saved: Option<&Saved>,
+        profiles: Option<&crate::product::Profiles>,
+        macros: &[crate::bindings::Sequence],
+        plate: Option<u8>,
+    ) -> Option<Self> {
+        if !supported(unit.pid) || multi_slot(unit.pid) {
+            return None;
+        }
+        let p = PRODUCTS.get(&unit.pid)?;
+        let set = profiles?;
+        let mut result = saved
+            .and_then(|s| Self::from_profile(unit, s, profiles, macros, plate))
+            .unwrap_or_else(|| Self {
+                wake_color: false,
+                unit,
+                buttons: None,
+                fields: Vec::new(),
+                zones: BTreeMap::new(),
+                slot: None,
+                rules: Rules::default(),
+            });
+        let settings = set
+            .settings
+            .get(&set.selected)
+            .and_then(|s| s.get(&unit.pid));
+        let prefs = set.preferences.get(&set.selected);
+        if let Some(fields) = settings {
+            for &control in &p.controls {
+                if !eligible(unit.pid, control)
+                    || device_setting(unit.pid, control)
+                    || firmware_setting(p.model, control)
+                {
+                    continue;
+                }
+                let key = setting_key(control);
+                if result
+                    .fields
+                    .iter()
+                    .any(|(existing, _)| setting_key(*existing) == key)
+                {
+                    continue;
+                }
+                match (control, fields.get(&key).copied()) {
+                    (c, Some(v @ Value::Polling(hz)))
+                        if c.polling_control()
+                            && (c.rates_for(unit.pid).contains(&hz)
+                                || polling::saved_rate(unit.pid, hz)) =>
+                    {
+                        result.fields.push((c, Target::Setting(v)));
+                    }
+                    (c @ Control::Brightness { .. }, Some(v @ Value::Brightness(_))) => {
+                        result.fields.push((c, Target::Setting(v)));
+                    }
+                    _ => {}
+                }
+            }
+            for (key, &value) in fields {
+                if (key.starts_with("zone-") && matches!(value, Value::Brightness(_)))
+                    || (key.starts_with("effect-")
+                        && matches!(value, Value::Effect(..) | Value::Preset(_)))
+                {
+                    result
+                        .zones
+                        .entry(key.clone())
+                        .or_insert(Target::Setting(value));
+                }
+            }
+        }
+        if let Some(prefs) = prefs
+            && super::quick_lighting::monochrome(unit.pid)
+            && let Some(crate::product::Preference::Choice(name)) =
+                prefs.get(&crate::product::preference_key(
+                    "Lighting",
+                    "Effects",
+                    "Quick Effect",
+                ))
+        {
+            let id = match name.as_str() {
+                "Static" => Some(1),
+                "Breathing" => Some(2),
+                _ => None,
+            };
+            if let Some(id) = id {
+                for effect in p
+                    .controls
+                    .iter()
+                    .filter_map(|&c| super::quick_lighting::fixed_effect(unit.pid, c))
+                {
+                    result
+                        .zones
+                        .entry(setting_key(effect))
+                        .or_insert(Target::FixedEffect(id));
+                }
+            }
+        }
+        (result.rules.any()
+            || result.buttons.is_some()
+            || !result.fields.is_empty()
+            || !result.zones.is_empty())
+        .then_some(result)
     }
 
     pub fn from_profile(

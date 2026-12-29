@@ -70,6 +70,7 @@ impl App {
                 .linked
                 .iter()
                 .any(|s| s.config.needs_filter())
+            && self.game_keys.desktop.is_empty()
             && !self.online
             && self.hardware.connected.iter().all(|pid| {
                 PRODUCTS.get(pid).is_some_and(|p| {
@@ -85,6 +86,7 @@ impl App {
         let mut result = if next == DesktopAccess::Selected {
             Ok(())
         } else {
+            self.stop_all_desktop_mouse_buttons();
             self.release_keyboard_blocks()
         };
         let state = &mut self.game_keys;
