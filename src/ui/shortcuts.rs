@@ -2416,54 +2416,66 @@ mod tests {
     #[test]
     fn local_profile_shortcuts_and_cycling_work_for_no_obm_mouse() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::workspace(&Context::default());
-        app.test_desktop(&dir);
-        let pid = 0x006e;
-        app.hardware.discovered(Ok(vec![pid]));
-        let set = app.library.products.entry(pid).or_default();
-        set.entries.clear();
-        set.entries.insert("Gaming1".into(), Default::default());
-        set.entries.insert("Lavoro".into(), Default::default());
-        set.selected = "Lavoro".into();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let mut app = App::workspace(&Context::default());
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.test_desktop(&dir);
+            let pid = 0x006e;
+            app.hardware.discovered(Ok(vec![pid]));
+            let mut next = app.library.clone();
+            let set = next.products.entry(pid).or_default();
+            set.entries.clear();
+            set.entries.insert("Gaming1".into(), Default::default());
+            set.entries.insert("Lavoro".into(), Default::default());
+            set.selected = "Lavoro".into();
+            assert!(app.update_library(next));
 
-        let actions = app.destinations();
-        assert!(actions.iter().any(|(d, _)| {
-            *d == Destination::LocalProfile {
-                model: pid,
-                name: "Gaming1".into(),
-            }
-        }));
-        assert!(actions.iter().any(|(d, _)| {
-            *d == Destination::Cycle {
-                model: pid,
-                backward: false,
-            }
-        }));
+            let actions = app.destinations();
+            assert!(actions.iter().any(|(d, _)| {
+                *d == Destination::LocalProfile {
+                    model: pid,
+                    name: "Gaming1".into(),
+                }
+            }));
+            assert!(actions.iter().any(|(d, _)| {
+                *d == Destination::Cycle {
+                    model: pid,
+                    backward: false,
+                }
+            }));
 
-        let link = Link {
-            chord: Chord {
-                usage: 104,
-                mods: 0,
-            },
-            enabled: true,
-            action: Destination::LocalProfile {
-                model: pid,
-                name: "Gaming1".into(),
-            },
-        };
-        assert!(Link::valid(std::slice::from_ref(&link)));
-        assert!(app.save_global_links(vec![link]));
-        app.follow_local_profile_shortcut(pid, "Gaming1", Some("FPS"));
-        assert!(matches!(
-            &app.global_links()[0].action,
-            Destination::LocalProfile { model, name } if *model == pid && name == "FPS"
-        ));
-        app.follow_local_profile_shortcut(pid, "FPS", None);
-        assert!(app.global_links().is_empty());
+            let link = Link {
+                chord: Chord {
+                    usage: 104,
+                    mods: 0,
+                },
+                enabled: true,
+                action: Destination::LocalProfile {
+                    model: pid,
+                    name: "Gaming1".into(),
+                },
+            };
+            assert!(Link::valid(std::slice::from_ref(&link)));
+            assert!(app.save_global_links(vec![link]));
+            app.follow_local_profile_shortcut(pid, "Gaming1", Some("FPS"));
+            assert!(matches!(
+                &app.global_links()[0].action,
+                Destination::LocalProfile { model, name } if *model == pid && name == "FPS"
+            ));
+            app.follow_local_profile_shortcut(pid, "FPS", None);
+            assert!(app.global_links().is_empty());
 
-        app.cycle_profiles(pid, false);
-        assert_eq!(app.library.products[&pid].selected, "Gaming1");
-        app.cycle_profiles(pid, true);
-        assert_eq!(app.library.products[&pid].selected, "Lavoro");
+            app.cycle_profiles(pid, false);
+            assert_eq!(app.library.products[&pid].selected, "Gaming1");
+            app.cycle_profiles(pid, true);
+            let (id, Job::LiveButtons(req), _) = script.next_request().unwrap() else {
+                panic!("expected live buttons request");
+            };
+            assert_eq!(req.plan.selection(), Some("Lavoro"));
+            script.deliver(Some(id), Reply::LiveButtons(Ok(req.plan)));
+            app.replies();
+            assert_eq!(app.library.products[&pid].selected, "Lavoro");
+        });
     }
 }

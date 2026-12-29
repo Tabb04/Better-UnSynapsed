@@ -1545,7 +1545,7 @@ fn deathadder_essential_local_switch_applies_polling_brightness_and_monochrome_e
         extended: true,
         zone: 1,
     };
-    let polling = Control::Polling(0);
+    let polling = Control::Polling(0xff);
     let settings = profiles
         .settings
         .entry("Gaming1".into())
