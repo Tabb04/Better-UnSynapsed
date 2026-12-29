@@ -1525,13 +1525,15 @@ fn stopping_game_mode_without_a_readback_revokes_only_the_matching_rule() {
 }
 
 #[test]
-fn deathadder_essential_local_switch_applies_polling_brightness_and_monochrome_effect()
--> Result<()> {
+fn deathadder_essential_local_switch_applies_polling_brightness_and_monochrome_effect() -> Result<()>
+{
     use crate::product::{Preference, Profiles, preference_key};
     let pid = 0x006e;
     let unit = Unit::new(pid, b"mouse", 1);
     let mut profiles = Profiles::default();
-    profiles.entries.insert("Gaming1".into(), Default::default());
+    profiles
+        .entries
+        .insert("Gaming1".into(), Default::default());
     profiles.selected = "Gaming1".into();
     let logo = Control::Brightness {
         tx: 0x3f,

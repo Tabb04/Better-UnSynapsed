@@ -644,12 +644,9 @@ impl Request {
         }
         if let Some(prefs) = prefs
             && super::quick_lighting::monochrome(unit.pid)
-            && let Some(crate::product::Preference::Choice(name)) =
-                prefs.get(&crate::product::preference_key(
-                    "Lighting",
-                    "Effects",
-                    "Quick Effect",
-                ))
+            && let Some(crate::product::Preference::Choice(name)) = prefs.get(
+                &crate::product::preference_key("Lighting", "Effects", "Quick Effect"),
+            )
         {
             let id = match name.as_str() {
                 "Static" => Some(1),

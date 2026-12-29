@@ -103,11 +103,13 @@ impl Filter {
     }
     fn active(&mut self) -> bool {
         self.exit.is_none()
-            && self.observe(crate::foreground::interactive() && {
-                self.target.as_ref().is_none_or(|(target, process)| {
-                    target.focused() && owner(target.window) == *process
-                })
-            })
+            && self.observe(
+                crate::foreground::interactive() && {
+                    self.target.as_ref().is_none_or(|(target, process)| {
+                        target.focused() && owner(target.window) == *process
+                    })
+                },
+            )
     }
     fn observe(&mut self, focused: bool) -> bool {
         // A callback may pass a release to an overlay that is gone by

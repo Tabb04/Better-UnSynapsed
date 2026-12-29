@@ -1004,8 +1004,9 @@ impl App {
                 {
                     self.select_catalog_profile(p, &name);
                 } else {
-                    self.msg = "Shortcut unavailable. Check the connected device and saved profile."
-                        .into();
+                    self.msg =
+                        "Shortcut unavailable. Check the connected device and saved profile."
+                            .into();
                 }
                 return;
             }

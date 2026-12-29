@@ -186,10 +186,7 @@ impl App {
         {
             let names: Vec<String> = set.entries.keys().cloned().collect();
             if names.len() >= 2 {
-                let current = names
-                    .iter()
-                    .position(|n| n == &set.selected)
-                    .unwrap_or(0);
+                let current = names.iter().position(|n| n == &set.selected).unwrap_or(0);
                 let next = if backward {
                     if current == 0 {
                         names.len() - 1
